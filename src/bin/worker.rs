@@ -22,9 +22,12 @@ use rs_wgcna::filter::{
 use rs_wgcna::hclust::{hclust_average, HClust};
 use rs_wgcna::io::{read_expression, read_trait_aligned, write_expression};
 use rs_wgcna::kme::kme;
+use rs_wgcna::kwithin::full_module_kwithin;
+use rs_wgcna::hub_priority::{aggregate_priority, rank_round, RankRound};
 use rs_wgcna::module_trait::module_trait_cor;
 use rs_wgcna::network::{NetworkType, TomDenom, TomType};
 use rs_wgcna::pipeline::blockwise_modules_with_tree;
+use rs_wgcna::resampling::{resample_indices, Resampling, SplitMix64};
 use rs_wgcna::sft::{pick_soft_threshold, scale_free_check};
 use rs_wgcna::stats::pearson_vec;
 use rs_wgcna::tom::tom_from_cor;
@@ -47,6 +50,10 @@ struct Params {
     module_detail: ModuleDetailParams,
     #[serde(default)]
     hub: HubParams,
+    #[serde(default)]
+    rean: ReanParams,
+    #[serde(default)]
+    hub_priority: HubPriorityParams,
     #[serde(default)]
     overview: OverviewParams,
     #[serde(default)]
@@ -179,6 +186,65 @@ impl Default for HubParams {
             power: 6.0,
             top_n_neighbors: 20,
             max_hubs: 30,
+        }
+    }
+}
+
+// ReanParams drives the R-EAN (Reliability- and Evidence-Aware Network) analysis.
+// The first implemented metric is edge_stability: bootstrap-resampled TOM edge
+// existence frequency over the hub-network node set.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct ReanParams {
+    select_module: String,
+    n_bootstraps: usize,
+    seed: u64,
+}
+
+impl Default for ReanParams {
+    fn default() -> Self {
+        ReanParams {
+            select_module: String::new(),
+            n_bootstraps: 100,
+            seed: 42,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct HubPriorityParams {
+    select_module: String,
+    n_bootstraps: usize,
+    seed: u64,
+    top_k: usize,
+    resampling: String, // "iid" | "stratified"
+    strata_column: String,
+    design_confirmed: bool,
+    trait_source: String, // "none" for the MVP
+    trait_column: String,
+    trait_kind: String,
+    trait_reference: String,
+    trait_comparison: String,
+    tie_tol: f64,
+}
+
+impl Default for HubPriorityParams {
+    fn default() -> Self {
+        HubPriorityParams {
+            select_module: String::new(),
+            n_bootstraps: 200,
+            seed: 42,
+            top_k: 10,
+            resampling: "iid".into(),
+            strata_column: String::new(),
+            design_confirmed: false,
+            trait_source: "none".into(),
+            trait_column: String::new(),
+            trait_kind: "none".into(),
+            trait_reference: String::new(),
+            trait_comparison: String::new(),
+            tie_tol: 1e-9,
         }
     }
 }
@@ -318,6 +384,8 @@ struct HubGene {
     gene: String,
     kme: f64,
     gs: f64,
+    /// Standard kWithin: sum of adjacency over the full module (non-diagonal).
+    module_kwithin: f64,
 }
 
 #[derive(Serialize)]
@@ -327,7 +395,15 @@ struct NetNode {
     kme: f64,
     gs: f64,
     degree: usize,
+    /// Sum of all non-diagonal TOM weights within the extracted node set. This is
+    /// NOT the standard WGCNA "kWithin"; it is scoped to the extracted node set.
+    extracted_tom_strength: f64,
+    /// Standard kWithin: sum of adjacency over the full module (non-diagonal).
+    module_kwithin: f64,
+    /// Scientific hub (passes the |kME| / conditional |GS| 判定).
     is_hub: bool,
+    /// Network seed (top max_hubs of the scientific hubs; the network is built around these).
+    is_seed: bool,
 }
 
 #[derive(Serialize)]
@@ -349,6 +425,59 @@ struct HubOutput {
     trait_name: String,
     hub_genes: Vec<HubGene>,
     network: NetworkOutput,
+    // Metadata so the UI can distinguish worker-emitted edges from display-level
+    // sparsification, and be explicit that the TOM used here is a candidate-pool
+    // approximation rather than a submatrix of the full-network TOM.
+    raw_edge_count: usize,
+    node_count: usize,
+    used_threshold: f64,
+    tom_scope: String,
+    tom_pool_size: usize,
+    weight_type: String,
+    network_type: String,
+    power: f64,
+    edge_set_completeness: String,
+    selected_trait: String,
+    selected_trait_significant: bool,
+    // The full candidate pool (gene ids) on which TOM was computed, so R-EAN can
+    // bootstrap on the exact same scope.
+    candidate_gene_ids: Vec<String>,
+    tom_type: String,
+    tom_denom: String,
+}
+
+#[derive(Serialize)]
+struct ReanEdge {
+    source: String,
+    target: String,
+    /// Number of valid bootstrap replicates where this edge passed the threshold.
+    pass_count: usize,
+    /// pass_count / valid_network_replicates; null when there are no valid replicates.
+    stability: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct ReanOutput {
+    module: String,
+    n_bootstraps: usize,
+    attempted: usize,
+    valid: usize,
+    invalid: usize,
+    invalid_reasons: Vec<ReanInvalidReason>,
+    seed: u64,
+    threshold: f64,
+    power: f64,
+    network_type: String,
+    tom_type: String,
+    tom_denom: String,
+    scope: String,
+    edges: Vec<ReanEdge>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReanInvalidReason {
+    reason: String,
+    count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -929,6 +1058,69 @@ fn run_module_detail_all(job_dir: &Path, trait_params: &ModuleTraitParams, threa
     write_progress(job_dir, "module_detail_all", "done", 1.0, "all module details done");
 }
 
+// --- hub selection helpers (also exercised by unit tests) ---
+
+/// Hub判定: |kME| > cutoff, and (only when the selected trait is significantly
+/// associated) also |GS| > cutoff.
+fn is_hub(kme: f64, gs: f64, kme_cutoff: f64, gs_cutoff: f64, selected_trait_significant: bool) -> bool {
+    kme > kme_cutoff && (!selected_trait_significant || gs > gs_cutoff)
+}
+
+/// Checks only the SELECTED trait's module association (|cor| > 0.6 AND p < 0.05),
+/// not any trait.
+fn module_trait_is_significant(module_cor: &[f64], module_p: &[f64], trait_names: &[String], selected_trait: &str) -> bool {
+    let Some(ti) = trait_names.iter().position(|t| t == selected_trait) else { return false };
+    ti < module_cor.len() && ti < module_p.len() && module_cor[ti].abs() > 0.6 && module_p[ti] < 0.05
+}
+
+/// Returns the hub gene indices (the hub table) for a kME-desc-sorted scored list,
+/// using the shared hub判定. Network seeds are the first `max_hubs` of this.
+fn select_hubs(scored: &[(usize, f64, f64)], kme_cutoff: f64, gs_cutoff: f64, selected_trait_significant: bool) -> Vec<usize> {
+    scored.iter()
+        .filter(|&&(_, k, g)| is_hub(k, g, kme_cutoff, gs_cutoff, selected_trait_significant))
+        .map(|&(gi, _, _)| gi)
+        .collect()
+}
+
+/// Resolves candidate-pool gene ids to filtered-expression indices. Panics on
+/// empty, duplicate, or unresolvable ids, so the R-EAN scope never silently shrinks.
+fn resolve_candidate_pool(gene_to_idx: &std::collections::HashMap<&str, usize>, ids: &[String]) -> Vec<usize> {
+    if ids.is_empty() {
+        panic!("candidate pool is empty (re-run hub to enable R-EAN)");
+    }
+    let mut out: Vec<usize> = Vec::with_capacity(ids.len());
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for id in ids {
+        let gi = gene_to_idx
+            .get(id.as_str())
+            .copied()
+            .unwrap_or_else(|| panic!("candidate gene not found in filtered expression: {id}"));
+        if !seen.insert(gi) {
+            panic!("duplicate candidate gene: {id}");
+        }
+        out.push(gi);
+    }
+    out
+}
+
+/// Returns Ok(()) when every resampled gene vector is finite and non-constant
+/// (non-zero variance). Otherwise Err with the first offending gene, for diagnostics.
+/// This runs BEFORE Pearson so NaN/zero-variance never enters correlation/TOM.
+fn validate_round_vectors(gene_expr: &[Vec<f64>]) -> Result<(), String> {
+    for (i, g) in gene_expr.iter().enumerate() {
+        if g.iter().any(|v| !v.is_finite()) {
+            return Err(format!("gene {i} has non-finite values"));
+        }
+        if g.len() >= 2 {
+            let first = g[0];
+            if g.iter().all(|&v| v == first) {
+                return Err(format!("gene {i} is constant (zero variance)"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_hub(job_dir: &Path, params: &HubParams, net_params: &NetworkParams, trait_params: &ModuleTraitParams, threads: usize) {
     let exp = read_filtered(job_dir);
     let mj = read_modules(job_dir);
@@ -945,23 +1137,37 @@ fn run_hub(job_dir: &Path, params: &HubParams, net_params: &NetworkParams, trait
     let mod_idx: Vec<usize> = (0..g).filter(|&i| mj.colors[i] == sel_module).collect();
     let me = module_eigengene(&exp.data, &mod_idx);
 
-    // Smart hub definition: reference GS (trait) only when the module has a
-    // "significant strong" trait association (|cor| > 0.6 AND p < 0.05).
-    // Otherwise use kME alone, regardless of phenotype data.
-    let mut has_sig_trait = false;
-    let mt: MtaitOutput = read_json(job_dir, "step4_mtrait.json");
-    if let Some(mi) = mt.modules.iter().position(|m| *m == sel_module) {
-        for ti in 0..mt.traits.len() {
-            if mi < mt.cor.len() && ti < mt.cor[mi].len() && mi < mt.p.len() && ti < mt.p[mi].len() {
-                if mt.cor[mi][ti].abs() > 0.6 && mt.p[mi][ti] < 0.05 {
-                    has_sig_trait = true;
-                    break;
-                }
-            }
-        }
-    }
+    // Smart hub definition: reference GS only when the SELECTED trait has a
+    // "significant strong" module association (|cor| > 0.6 AND p < 0.05).
+    // Otherwise use kME alone. The flag is recorded as selected_trait_significant.
+    let selected_trait_significant = {
+        let sel = traits.get(t_idx).cloned().unwrap_or_default();
+        let mt: MtaitOutput = read_json(job_dir, "step4_mtrait.json");
+        mt.modules.iter().position(|m| *m == sel_module).map_or(false, |mi| {
+            module_trait_is_significant(
+                mt.cor.get(mi).map(|v| v.as_slice()).unwrap_or(&[]),
+                mt.p.get(mi).map(|v| v.as_slice()).unwrap_or(&[]),
+                &mt.traits,
+                &sel,
+            )
+        })
+    };
 
     use std::collections::{HashMap, HashSet};
+
+    // Standard kWithin = sum of adjacency (not TOM) over the FULL module,
+    // non-diagonal. Shared function; rejects degenerate genes up front so NaN never
+    // contaminates the whole module.
+    let n_mod = mod_idx.len();
+    let mut mod_expr = Mat::<f64>::zeros(n_mod, exp.n_samples());
+    for (i, &gi) in mod_idx.iter().enumerate() {
+        for j in 0..exp.n_samples() {
+            mod_expr[(i, j)] = exp.data[(gi, j)];
+        }
+    }
+    let nt_mod = parse_network_type(&net_params.network_type);
+    let kw = full_module_kwithin(&mod_expr, params.power, nt_mod, threads).expect("module kWithin");
+    let module_kwithin: HashMap<usize, f64> = mod_idx.iter().copied().zip(kw.into_iter()).collect();
 
     // Score every module gene by kME + GS once, then reuse for the table, the
     // hub seeds, and the candidate pool.
@@ -977,29 +1183,20 @@ fn run_hub(job_dir: &Path, params: &HubParams, net_params: &NetworkParams, trait
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     let metric: HashMap<usize, (f64, f64)> = scored.iter().map(|&(gi, k, g)| (gi, (k, g))).collect();
 
-    // Hub gene table: |kME| > cutoff, and (only when a significant strong trait
-    // exists) also |GS| > cutoff; sorted by kME (desc).
-    let mut hub = Vec::new();
-    for &(gi, k, g) in &scored {
-        let pass = k > params.kme_cutoff && (!has_sig_trait || g > params.gs_cutoff);
-        if pass {
-            hub.push(HubGene {
-                gene: mj.genes[gi].clone(),
-                kme: k,
-                gs: g,
-            });
-        }
-    }
+    // Hub gene table: |kME| > cutoff, and (only when the selected trait is
+    // significantly associated) also |GS| > cutoff; sorted by kME (desc).
+    let hub_idx: Vec<usize> = select_hubs(&scored, params.kme_cutoff, params.gs_cutoff, selected_trait_significant);
+    let hub: Vec<HubGene> = hub_idx.iter().map(|&gi| {
+        let (k, g) = metric.get(&gi).copied().unwrap_or((0.0, 0.0));
+        HubGene { gene: mj.genes[gi].clone(), kme: k, gs: g, module_kwithin: module_kwithin.get(&gi).copied().unwrap_or(0.0) }
+    }).collect();
 
-    // --- network visualization: hub genes (kME > cutoff) + their neighbors ---
+    // --- network visualization: seeds + their neighbors ---
 
-    // 2. hub genes = kME > cutoff, limited to max_hubs
-    let hub_genes: Vec<usize> = scored
-        .iter()
-        .filter(|&&(_, k, _)| k > params.kme_cutoff)
-        .take(params.max_hubs)
-        .map(|&(gi, _, _)| gi)
-        .collect();
+    // Network seeds = top max_hubs of the hub table (an ordered subset). The drawn
+    // network is built around the seeds; is_hub marks ALL scientific hubs.
+    let hub_genes: Vec<usize> = hub_idx.iter().take(params.max_hubs).copied().collect();
+    let hub_all_set: HashSet<usize> = hub_idx.iter().copied().collect();
 
     // 3. candidates = hubs + top pool by kME (for TOM computation)
     const CANDIDATE_POOL: usize = 400;
@@ -1038,8 +1235,8 @@ fn run_hub(job_dir: &Path, params: &HubParams, net_params: &NetworkParams, trait
         threads,
     );
 
-    // 5. per-hub top-N neighbors (by weight, above threshold)
-    let mut kept: HashSet<(usize, usize)> = HashSet::new();
+    // 5. node set = hub seeds + each hub's top-N neighbors (above threshold)
+    let mut node_set: HashSet<usize> = hub_pos.clone();
     for &h in &hub_pos {
         let mut nb: Vec<(usize, f64)> = Vec::new();
         for b in 0..ng {
@@ -1053,28 +1250,47 @@ fn run_hub(job_dir: &Path, params: &HubParams, net_params: &NetworkParams, trait
         }
         nb.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         for &(b, _) in nb.iter().take(params.top_n_neighbors) {
-            kept.insert(if h < b { (h, b) } else { (b, h) });
+            node_set.insert(b);
+        }
+    }
+    let mut node_vec: Vec<usize> = node_set.into_iter().collect();
+    node_vec.sort_unstable();
+
+    // 6. keep every edge induced by the node set — hub--hub, hub--neighbor and
+    //    neighbor--neighbor — so the graph is not a star of hub-only edges.
+    let mut edges: Vec<NetEdge> = Vec::new();
+    let mut degree: HashMap<usize, usize> = HashMap::new();
+    for i in 0..node_vec.len() {
+        for j in (i + 1)..node_vec.len() {
+            let (a, b) = (node_vec[i], node_vec[j]);
+            let w = tom[(a, b)];
+            if w > params.weight_threshold {
+                *degree.entry(a).or_insert(0) += 1;
+                *degree.entry(b).or_insert(0) += 1;
+                edges.push(NetEdge {
+                    source: mj.genes[candidate[a]].clone(),
+                    target: mj.genes[candidate[b]].clone(),
+                    weight: w,
+                });
+            }
         }
     }
 
-    // 6. nodes (hubs + neighbors) + edges + degree
-    let mut node_set: HashSet<usize> = hub_pos.clone();
-    let mut edges: Vec<NetEdge> = Vec::new();
-    let mut degree: HashMap<usize, usize> = HashMap::new();
-    for &(a, b) in &kept {
-        node_set.insert(a);
-        node_set.insert(b);
-        *degree.entry(a).or_insert(0) += 1;
-        *degree.entry(b).or_insert(0) += 1;
-        edges.push(NetEdge {
-            source: mj.genes[candidate[a]].clone(),
-            target: mj.genes[candidate[b]].clone(),
-            weight: tom[(a, b)],
-        });
-    }
-
     let mut nodes: Vec<NetNode> = Vec::new();
-    for &idx in &node_set {
+    // extracted_tom_strength = sum of non-diagonal TOM weights within the node
+    // set. Unlike topological degree (which saturates on dense subgraphs), this
+    // keeps variation. NOT the standard full-module kWithin.
+    let mut tom_strength: HashMap<usize, f64> = HashMap::new();
+    for &a in &node_vec {
+        let mut s = 0.0;
+        for &b in &node_vec {
+            if b != a {
+                s += tom[(a, b)];
+            }
+        }
+        tom_strength.insert(a, s);
+    }
+    for &idx in &node_vec {
         let gi = candidate[idx];
         let (k, g) = metric.get(&gi).copied().unwrap_or((0.0, 0.0));
         nodes.push(NetNode {
@@ -1083,10 +1299,18 @@ fn run_hub(job_dir: &Path, params: &HubParams, net_params: &NetworkParams, trait
             kme: k,
             gs: g,
             degree: degree.get(&idx).copied().unwrap_or(0),
-            is_hub: hub_pos.contains(&idx),
+            extracted_tom_strength: tom_strength.get(&idx).copied().unwrap_or(0.0),
+            module_kwithin: module_kwithin.get(&gi).copied().unwrap_or(0.0),
+            is_hub: hub_all_set.contains(&gi),
+            is_seed: hub_pos.contains(&idx),
         });
     }
 
+    let raw_edge_count = edges.len();
+    let node_count = nodes.len();
+    let used_threshold = params.weight_threshold;
+    let tom_pool_size = ng;
+    let candidate_gene_ids: Vec<String> = candidate.iter().map(|&gi| mj.genes[gi].clone()).collect();
     write_json(
         job_dir,
         "step6_hub.json",
@@ -1095,9 +1319,636 @@ fn run_hub(job_dir: &Path, params: &HubParams, net_params: &NetworkParams, trait
             trait_name: traits.get(t_idx).cloned().unwrap_or_default(),
             hub_genes: hub,
             network: NetworkOutput { nodes, edges },
+            raw_edge_count,
+            node_count,
+            used_threshold,
+            tom_scope: "candidate_pool".to_string(),
+            tom_pool_size,
+            weight_type: "TOM".to_string(),
+            network_type: net_params.network_type.clone(),
+            power: params.power,
+            edge_set_completeness: "thresholded".to_string(),
+            selected_trait: traits.get(t_idx).cloned().unwrap_or_default(),
+            selected_trait_significant,
+            candidate_gene_ids,
+            tom_type: net_params.tom_type.clone(),
+            tom_denom: net_params.tom_denom.clone(),
         },
     );
     write_progress(job_dir, "hub", "done", 1.0, "hub genes done");
+}
+
+// Minimal read-only view of step6_hub.json (HubOutput is Serialize-only).
+#[derive(Deserialize)]
+struct ReanHubRead {
+    #[serde(default)]
+    module: String,
+    network: ReanNetRead,
+    #[serde(default)]
+    power: f64,
+    #[serde(default)]
+    used_threshold: f64,
+    #[serde(default)]
+    network_type: String,
+    #[serde(default)]
+    tom_type: String,
+    #[serde(default)]
+    tom_denom: String,
+    #[serde(default)]
+    candidate_gene_ids: Vec<String>,
+}
+#[derive(Deserialize)]
+struct ReanNetRead {
+    #[serde(default)]
+    edges: Vec<ReanEdgeRead>,
+}
+#[derive(Deserialize)]
+struct ReanEdgeRead {
+    source: String,
+    target: String,
+}
+
+// run_rean computes the first R-EAN metric, edge_stability: for each bootstrap
+// replicate the samples are resampled with replacement, the TOM over the SAME
+// candidate pool as the original hub network is recomputed, and an original
+// network edge is counted when its TOM exceeds the original edge threshold.
+// `stability` is the fraction of replicates in which the edge exists.
+fn run_rean(job_dir: &Path, params: &ReanParams, _net_params: &NetworkParams, threads: usize) {
+    write_progress(job_dir, "rean", "running", 0.1, "reading hub candidate pool...");
+    let exp = read_filtered(job_dir);
+    let mj = read_modules(job_dir);
+    let hub: ReanHubRead = read_json(job_dir, "step6_hub.json");
+
+    let gene_to_idx: std::collections::HashMap<&str, usize> =
+        mj.genes.iter().enumerate().map(|(i, g)| (g.as_str(), i)).collect();
+
+    // Strict input validation: the candidate pool must be present, unique, and
+    // fully resolvable; every original network edge must resolve. Otherwise the
+    // stability computation would silently shrink scope / drop edges.
+    let cand_idx: Vec<usize> = resolve_candidate_pool(&gene_to_idx, &hub.candidate_gene_ids);
+    let ng = cand_idx.len();
+    let n_samples = exp.n_samples();
+
+    // Original network edges, mapped to candidate-pool positions.
+    let cand_pos: std::collections::HashMap<usize, usize> =
+        cand_idx.iter().enumerate().map(|(i, &gi)| (gi, i)).collect();
+    let edge_pairs: Vec<((usize, usize), String, String)> = hub
+        .network
+        .edges
+        .iter()
+        .map(|e| {
+            let a = gene_to_idx
+                .get(e.source.as_str())
+                .copied()
+                .unwrap_or_else(|| panic!("edge source not found in filtered expression: {}", e.source));
+            let b = gene_to_idx
+                .get(e.target.as_str())
+                .copied()
+                .unwrap_or_else(|| panic!("edge target not found in filtered expression: {}", e.target));
+            let ap = cand_pos
+                .get(&a)
+                .copied()
+                .unwrap_or_else(|| panic!("edge source not in candidate pool: {}", e.source));
+            let bp = cand_pos
+                .get(&b)
+                .copied()
+                .unwrap_or_else(|| panic!("edge target not in candidate pool: {}", e.target));
+            ((ap, bp), e.source.clone(), e.target.clone())
+        })
+        .collect();
+
+    write_progress(job_dir, "rean", "running", 0.3, &format!("bootstrapping {ng} candidate genes..."));
+    let nt = parse_network_type(&hub.network_type);
+    let tt = parse_tom_type(&hub.tom_type);
+    let td = parse_tom_denom(&hub.tom_denom);
+    let threshold = hub.used_threshold;
+    let mut rng = SplitMix64::new(params.seed);
+    let mut counts: Vec<usize> = vec![0; edge_pairs.len()];
+    let mut valid = 0usize;
+    let mut invalid = 0usize;
+    let mut invalid_reasons: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for b in 0..params.n_bootstraps {
+        let boot: Vec<usize> = (0..n_samples).map(|_| rng.below(n_samples).expect("sample index")).collect();
+
+        // Build the resampled expression vector for every candidate gene once.
+        let mut gene_expr: Vec<Vec<f64>> = Vec::with_capacity(ng);
+        for &gi in &cand_idx {
+            gene_expr.push(boot.iter().map(|&j| exp.data[(gi, j)]).collect());
+        }
+
+        // Pre-Pearson validation: a zero-variance / non-finite gene invalidates the
+        // WHOLE round (fixed pool; never drop the degenerate gene and keep going).
+        if let Err(reason) = validate_round_vectors(&gene_expr) {
+            invalid += 1;
+            *invalid_reasons.entry(reason).or_insert(0) += 1;
+            continue;
+        }
+
+        // Correlation + non-finite safety net.
+        let mut cor = Mat::<f64>::zeros(ng, ng);
+        let mut bad = false;
+        for a in 0..ng {
+            for bb in (a + 1)..ng {
+                let c = pearson_vec(&gene_expr[a], &gene_expr[bb]);
+                if !c.is_finite() {
+                    bad = true;
+                    break;
+                }
+                cor[(a, bb)] = c;
+                cor[(bb, a)] = c;
+            }
+            if bad { break; }
+            cor[(a, a)] = 1.0;
+        }
+        if bad {
+            invalid += 1;
+            *invalid_reasons.entry("non-finite correlation".to_string()).or_insert(0) += 1;
+            continue;
+        }
+
+        let tom = tom_from_cor(&cor, hub.power, nt, tt, td, threads);
+        let mut bad_tom = false;
+        'tom_check: for a in 0..ng {
+            for bb in (a + 1)..ng {
+                if !tom[(a, bb)].is_finite() {
+                    bad_tom = true;
+                    break 'tom_check;
+                }
+            }
+        }
+        if bad_tom {
+            invalid += 1;
+            *invalid_reasons.entry("non-finite TOM".to_string()).or_insert(0) += 1;
+            continue;
+        }
+
+        valid += 1;
+        for (i, pair) in edge_pairs.iter().enumerate() {
+            let (a, b) = pair.0;
+            if tom[(a, b)] > threshold {
+                counts[i] += 1;
+            }
+        }
+
+        if (b + 1) % 10 == 0 || b + 1 == params.n_bootstraps {
+            write_progress(
+                job_dir,
+                "rean",
+                "running",
+                0.3 + 0.6 * (b + 1) as f64 / params.n_bootstraps as f64,
+                &format!("bootstrap {}/{}", b + 1, params.n_bootstraps),
+            );
+        }
+    }
+
+    let attempted = params.n_bootstraps;
+    let invalid_reasons: Vec<ReanInvalidReason> = invalid_reasons
+        .into_iter()
+        .map(|(reason, count)| ReanInvalidReason { reason, count })
+        .collect();
+
+    let edges: Vec<ReanEdge> = edge_pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (_, source, target))| ReanEdge {
+            source: source.clone(),
+            target: target.clone(),
+            pass_count: counts[i],
+            stability: if valid > 0 { Some(counts[i] as f64 / valid as f64) } else { None },
+        })
+        .collect();
+
+    write_json(
+        job_dir,
+        "step7_rean.json",
+        &ReanOutput {
+            module: hub.module.clone(),
+            n_bootstraps: attempted,
+            attempted,
+            valid,
+            invalid,
+            invalid_reasons,
+            seed: params.seed,
+            threshold,
+            power: hub.power,
+            network_type: hub.network_type.clone(),
+            tom_type: hub.tom_type.clone(),
+            tom_denom: hub.tom_denom.clone(),
+            scope: "candidate_pool".to_string(),
+            edges,
+        },
+    );
+    write_progress(job_dir, "rean", "done", 1.0, "edge stability done");
+}
+
+#[derive(Serialize, Deserialize)]
+struct HubPriorityGene {
+    gene: String,
+    kwithin: f64,
+    kme_signed: f64,
+    kme_abs: f64,
+    rank_lower: usize,
+    rank_upper: usize,
+    midrank_median: Option<f64>,
+    midrank_p05: Option<f64>,
+    midrank_p95: Option<f64>,
+    mean_top_k: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HubPriorityOutput {
+    module: String,
+    method_version: String,
+    scope: String,
+    n_bootstraps: usize,
+    attempted: usize,
+    valid: usize,
+    invalid: usize,
+    invalid_reasons: Vec<ReanInvalidReason>,
+    seed: u64,
+    top_k: usize,
+    resampling: String,
+    tie_tol: f64,
+    design_confirmed: bool,
+    trait_source: String,
+    power: f64,
+    network_type: String,
+    gene_count: usize,
+    sample_count: usize,
+    limited: bool,
+    direction_undetermined: usize,
+    strata_column: String,
+    stratum_count: usize,
+    strata_counts: Vec<usize>,
+    strata_fingerprint: String,
+    gene_fingerprint: String,
+    sample_fingerprint: String,
+    resource_note: String,
+    genes: Vec<HubPriorityGene>,
+}
+
+/// Read a discrete strata column from sample_info.tsv and encode it as integer ids
+/// aligned to `exp_samples`. Errors on missing sample / empty value (never guesses).
+fn read_sample_strata(job_dir: &Path, column: &str, exp_samples: &[String]) -> rs_wgcna::error::Result<Vec<usize>> {
+    use std::collections::HashMap;
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(true)
+        .flexible(true)
+        .from_path(job_dir.join("sample_info.tsv"))?;
+    let headers = rdr.headers()?.clone();
+    let col_idx = headers.iter().position(|h| h == column).ok_or_else(|| {
+        rs_wgcna::error::WgcnaError::InvalidInput(format!("sample_info column '{column}' not found"))
+    })?;
+    let mut map: HashMap<String, String> = HashMap::new();
+    for rec in rdr.records() {
+        let rec = rec?;
+        let id = rec.get(0).unwrap_or("").to_string();
+        let val = rec.get(col_idx).unwrap_or("").to_string();
+        if id.trim().is_empty() {
+            return Err(rs_wgcna::error::WgcnaError::InvalidInput(
+                "sample_info has an empty sample ID".into(),
+            ));
+        }
+        if map.contains_key(&id) {
+            return Err(rs_wgcna::error::WgcnaError::InvalidInput(format!(
+                "sample_info has duplicate sample ID '{id}'"
+            )));
+        }
+        map.insert(id, val);
+    }
+    let mut ids: Vec<String> = Vec::new();
+    let mut out = Vec::with_capacity(exp_samples.len());
+    for s in exp_samples {
+        let v = map.get(s).cloned().ok_or_else(|| {
+            rs_wgcna::error::WgcnaError::InvalidInput(format!("sample '{s}' missing from sample_info"))
+        })?;
+        if v.trim().is_empty() {
+            return Err(rs_wgcna::error::WgcnaError::InvalidInput(format!(
+                "sample '{s}' has empty/whitespace strata value for column '{column}'"
+            )));
+        }
+        let id = ids.iter().position(|x| *x == v).unwrap_or_else(|| {
+            ids.push(v.clone());
+            ids.len() - 1
+        });
+        out.push(id);
+    }
+    Ok(out)
+}
+
+/// FNV-1a 64-bit hash for deterministic order fingerprints.
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn write_hub_priority_tsv(job_dir: &Path, genes: &[HubPriorityGene]) {
+    let mut out = String::from("gene\tkwithin\tkme_signed\tkme_abs\trank_lower\trank_upper\tmidrank_median\tmidrank_p05\tmidrank_p95\tmean_top_k\n");
+    let f = |v: Option<f64>| v.map(|x| x.to_string()).unwrap_or_else(|| "NA".to_string());
+    for g in genes {
+        out.push_str(&format!(
+            "{}\t{:.6}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            g.gene,
+            g.kwithin,
+            g.kme_signed,
+            g.kme_abs,
+            g.rank_lower,
+            g.rank_upper,
+            f(g.midrank_median),
+            f(g.midrank_p05),
+            f(g.midrank_p95),
+            f(g.mean_top_k),
+        ));
+    }
+    std::fs::write(job_dir.join("step8_hub_priority.tsv"), out).expect("write hub_priority TSV");
+}
+
+// run_hub_priority: gene-level ranking stability over the FULL selected module
+// (fixed scope). Requires only filter + network committed params; trait is optional
+// (MVP: trait-less only). Bootstrap → per-round kWithin → tie-aware rank → aggregate.
+fn run_hub_priority(job_dir: &Path, params: &HubPriorityParams, net_params: &NetworkParams, threads: usize) {
+    use std::collections::HashMap;
+    write_progress(job_dir, "hub_priority", "running", 0.0, "reading expression...");
+    let exp = read_filtered(job_dir);
+    let mj = read_modules(job_dir);
+
+    // --- identity validation (before any indexing) ---
+    {
+        use std::collections::HashSet;
+        if exp.genes.iter().any(|x| x.trim().is_empty()) {
+            panic!("hub_priority: expression has an empty gene ID");
+        }
+        if exp.samples.iter().any(|x| x.trim().is_empty()) {
+            panic!("hub_priority: expression has an empty sample ID");
+        }
+        let mut seen = HashSet::new();
+        for x in &exp.genes {
+            if !seen.insert(x.as_str()) {
+                panic!("hub_priority: duplicate gene ID '{x}' in expression");
+            }
+        }
+        let mut seen_s = HashSet::new();
+        for x in &exp.samples {
+            if !seen_s.insert(x.as_str()) {
+                panic!("hub_priority: duplicate sample ID '{x}' in expression");
+            }
+        }
+        if mj.genes.len() != mj.colors.len() {
+            panic!(
+                "hub_priority: step3_modules.json genes/colors length mismatch ({} vs {})",
+                mj.genes.len(),
+                mj.colors.len()
+            );
+        }
+        let mut seen_m = HashSet::new();
+        for x in &mj.genes {
+            if x.trim().is_empty() {
+                panic!("hub_priority: step3_modules.json has an empty gene ID");
+            }
+            if !seen_m.insert(x.as_str()) {
+                panic!("hub_priority: duplicate gene ID '{x}' in step3_modules.json");
+            }
+        }
+    }
+
+    // --- validate params ---
+    if params.select_module.is_empty() {
+        panic!("hub_priority: select_module is required");
+    }
+    if params.select_module == "grey" {
+        panic!("hub_priority: grey module is not a recommended priority target");
+    }
+    if params.n_bootstraps == 0 || params.n_bootstraps > 1000 {
+        panic!("hub_priority: n_bootstraps must be in [1, 1000], got {}", params.n_bootstraps);
+    }
+    if params.resampling != "iid" && params.resampling != "stratified" {
+        panic!("hub_priority: resampling must be 'iid' or 'stratified', got '{}'", params.resampling);
+    }
+    // Every supported bootstrap scheme requires explicit sample-independence confirmation.
+    if !params.design_confirmed {
+        panic!("hub_priority: design_confirmed must be true (explicitly confirm sample independence) for iid or stratified resampling");
+    }
+    if params.trait_source != "none" {
+        panic!(
+            "hub_priority: trait_source '{}' is not supported yet (MVP is trait-less); set it to 'none'",
+            params.trait_source
+        );
+    }
+
+    // Module genes resolved to expression rows via explicit ID mapping (never by position).
+    let gene_row: HashMap<&str, usize> = exp.genes.iter().enumerate().map(|(i, g)| (g.as_str(), i)).collect();
+    let mod_gene_names: Vec<&str> = mj
+        .genes
+        .iter()
+        .zip(mj.colors.iter())
+        .filter(|(_, c)| *c == &params.select_module)
+        .map(|(g, _)| g.as_str())
+        .collect();
+    if mod_gene_names.is_empty() {
+        panic!("hub_priority: module '{}' not found", params.select_module);
+    }
+    let n_mod = mod_gene_names.len();
+    let mod_idx: Vec<usize> = mod_gene_names
+        .iter()
+        .map(|g| *gene_row.get(g).unwrap_or_else(|| panic!("hub_priority: module gene '{g}' not in expression")))
+        .collect();
+    if params.top_k == 0 || params.top_k > n_mod {
+        panic!("hub_priority: top_k must be in [1, {n_mod}], got {}", params.top_k);
+    }
+    // Resource precheck: g² × B correlation cost. Refuse with explanation rather than
+    // silently truncating the module.
+    let cost = (n_mod as u64).saturating_mul(n_mod as u64).saturating_mul(params.n_bootstraps as u64);
+    if cost > 1_000_000_000 {
+        panic!(
+            "hub_priority: resource estimate g²×B = {} exceeds 1e9 for module '{}' ({} genes × {} bootstraps); reduce B or choose a smaller module",
+            cost, params.select_module, n_mod, params.n_bootstraps
+        );
+    }
+
+    let n_samples = exp.n_samples();
+    let nt = parse_network_type(&net_params.network_type);
+    let design = if params.resampling == "stratified" { Resampling::Stratified } else { Resampling::Iid };
+    let strata: Vec<usize> = if params.resampling == "stratified" {
+        if params.strata_column.is_empty() {
+            panic!("hub_priority: stratified resampling requires strata_column");
+        }
+        read_sample_strata(job_dir, &params.strata_column, &exp.samples).expect("read sample strata")
+    } else {
+        vec![]
+    };
+
+    // --- original metrics (full module, no resample) ---
+    let mut mod_expr = Mat::<f64>::zeros(n_mod, n_samples);
+    for (i, &gi) in mod_idx.iter().enumerate() {
+        for j in 0..n_samples {
+            mod_expr[(i, j)] = exp.data[(gi, j)];
+        }
+    }
+    let orig_kw = full_module_kwithin(&mod_expr, net_params.power, nt, threads).expect("original kWithin");
+    let orig_me = module_eigengene(&mod_expr, &(0..n_mod).collect::<Vec<_>>());
+    let mut orig_kme_signed = vec![0.0f64; n_mod];
+    for i in 0..n_mod {
+        let gene: Vec<f64> = (0..n_samples).map(|j| mod_expr[(i, j)]).collect();
+        orig_kme_signed[i] = pearson_vec(&gene, &orig_me);
+    }
+    // Original descriptive metrics must be finite before serialization (else serde
+    // writes null and TSV writes NaN — never pretend that is a normal result).
+    if orig_kme_signed.iter().any(|v| !v.is_finite()) {
+        panic!("hub_priority: original kME has non-finite values (degenerate module eigengene)");
+    }
+    if orig_me.iter().any(|v| !v.is_finite()) {
+        panic!("hub_priority: original module eigengene has non-finite values");
+    }
+    let orig_rank = rank_round(&orig_kw, params.top_k, params.tie_tol).expect("original rank");
+
+    // --- bootstrap ---
+    write_progress(job_dir, "hub_priority", "running", 0.2, &format!("bootstrapping {n_mod} genes..."));
+    let mut rng = SplitMix64::new(params.seed);
+    let mut valid_rounds: Vec<RankRound> = Vec::new();
+    let mut invalid = 0usize;
+    let mut direction_undetermined = 0usize;
+    let mut invalid_reasons: HashMap<String, usize> = HashMap::new();
+
+    for b in 0..params.n_bootstraps {
+        let boot = resample_indices(&mut rng, n_samples, &design, &strata).expect("resample indices");
+        let mut gene_vecs: Vec<Vec<f64>> = Vec::with_capacity(n_mod);
+        for &gi in &mod_idx {
+            gene_vecs.push(boot.iter().map(|&j| exp.data[(gi, j)]).collect());
+        }
+        if let Err(reason) = validate_round_vectors(&gene_vecs) {
+            invalid += 1;
+            *invalid_reasons.entry(reason).or_insert(0) += 1;
+            if (b + 1) % 10 == 0 || b + 1 == params.n_bootstraps {
+                write_progress(job_dir, "hub_priority", "running", 0.2 + 0.7 * (b + 1) as f64 / params.n_bootstraps as f64, &format!("bootstrap {}/{} ({} invalid)", b + 1, params.n_bootstraps, invalid));
+            }
+            continue;
+        }
+        let mut res_expr = Mat::<f64>::zeros(n_mod, n_samples);
+        for (i, gv) in gene_vecs.iter().enumerate() {
+            for (j, &v) in gv.iter().enumerate() {
+                res_expr[(i, j)] = v;
+            }
+        }
+        let kw = match full_module_kwithin(&res_expr, net_params.power, nt, threads) {
+            Ok(kw) => kw,
+            Err(e) => {
+                invalid += 1;
+                *invalid_reasons.entry(format!("kWithin degenerate: {e}")).or_insert(0) += 1;
+                if (b + 1) % 10 == 0 || b + 1 == params.n_bootstraps {
+                    write_progress(job_dir, "hub_priority", "running", 0.2 + 0.7 * (b + 1) as f64 / params.n_bootstraps as f64, &format!("bootstrap {}/{} ({} invalid)", b + 1, params.n_bootstraps, invalid));
+                }
+                continue;
+            }
+        };
+        // Descriptive kME + direction alignment (NOT used for ranking). Recompute the
+        // eigengene, align its sign to the original ME at the same resample, then compute
+        // per-round signed kME. A near-zero / non-finite alignment marks the direction as
+        // undetermined (descriptive-only; the kWithin ranking stays valid).
+        let res_me_raw = module_eigengene(&res_expr, &(0..n_mod).collect::<Vec<_>>());
+        let orig_me_resampled: Vec<f64> = boot.iter().map(|&j| orig_me[j]).collect();
+        let align = pearson_vec(&res_me_raw, &orig_me_resampled);
+        if !align.is_finite() || align.abs() < 1e-6 {
+            direction_undetermined += 1;
+        }
+        let res_me_aligned: Vec<f64> = if align.is_finite() && align < 0.0 {
+            res_me_raw.iter().map(|v| -v).collect()
+        } else {
+            res_me_raw
+        };
+        for i in 0..n_mod {
+            let gene: Vec<f64> = (0..n_samples).map(|j| res_expr[(i, j)]).collect();
+            let _kme = pearson_vec(&gene, &res_me_aligned); // descriptive only
+        }
+        let rr = rank_round(&kw, params.top_k, params.tie_tol).expect("rank round");
+        valid_rounds.push(rr);
+        if (b + 1) % 10 == 0 || b + 1 == params.n_bootstraps {
+            write_progress(job_dir, "hub_priority", "running", 0.2 + 0.7 * (b + 1) as f64 / params.n_bootstraps as f64, &format!("bootstrap {}/{}", b + 1, params.n_bootstraps));
+        }
+    }
+
+    let summary = aggregate_priority(&valid_rounds, params.n_bootstraps, n_mod).expect("aggregate priority");
+
+    let mut genes: Vec<HubPriorityGene> = Vec::new();
+    for i in 0..n_mod {
+        genes.push(HubPriorityGene {
+            gene: mod_gene_names[i].to_string(),
+            kwithin: orig_kw[i],
+            kme_signed: orig_kme_signed[i],
+            kme_abs: orig_kme_signed[i].abs(),
+            rank_lower: orig_rank.rank_lower[i],
+            rank_upper: orig_rank.rank_upper[i],
+            midrank_median: summary.midrank_median[i],
+            midrank_p05: summary.midrank_p05[i],
+            midrank_p95: summary.midrank_p95[i],
+            mean_top_k: summary.mean_top_k[i],
+        });
+    }
+    let mut invalid_reasons: Vec<ReanInvalidReason> = invalid_reasons
+        .into_iter()
+        .map(|(reason, count)| ReanInvalidReason { reason, count })
+        .collect();
+    invalid_reasons.sort_by(|a, b| a.reason.cmp(&b.reason));
+    let mut uniq_strata = strata.clone();
+    uniq_strata.sort_unstable();
+    uniq_strata.dedup();
+    let stratum_count = uniq_strata.len();
+    let mut strata_counts: Vec<usize> = vec![0; stratum_count];
+    for &s in &strata {
+        strata_counts[s] += 1;
+    }
+    let strata_fingerprint = fnv1a(
+        &exp.samples
+            .iter()
+            .zip(strata.iter())
+            .map(|(s, st)| format!("{s}:{st}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let gene_fingerprint = fnv1a(&mod_gene_names.join("\n"));
+    let sample_fingerprint = fnv1a(&exp.samples.join("\n"));
+    let resource_note = format!(
+        "engineering budget: g²×B ≤ 1e9 correlation cost (g={n_mod}, B={}); default B=200 rejects modules with g ≳ 2236. This is an engineering cap, not a scientific threshold.",
+        params.n_bootstraps
+    );
+    let output = HubPriorityOutput {
+        module: params.select_module.clone(),
+        method_version: "hub_priority.v1".to_string(),
+        scope: "fixed_full_module".to_string(),
+        n_bootstraps: params.n_bootstraps,
+        attempted: params.n_bootstraps,
+        valid: summary.valid,
+        invalid: summary.invalid,
+        invalid_reasons,
+        seed: params.seed,
+        top_k: params.top_k,
+        resampling: params.resampling.clone(),
+        tie_tol: params.tie_tol,
+        design_confirmed: params.design_confirmed,
+        trait_source: params.trait_source.clone(),
+        power: net_params.power,
+        network_type: net_params.network_type.clone(),
+        gene_count: n_mod,
+        sample_count: n_samples,
+        limited: summary.invalid > 0,
+        direction_undetermined,
+        strata_column: params.strata_column.clone(),
+        stratum_count,
+        strata_counts,
+        strata_fingerprint: strata_fingerprint.to_string(),
+        gene_fingerprint: gene_fingerprint.to_string(),
+        sample_fingerprint: sample_fingerprint.to_string(),
+        resource_note,
+        genes,
+    };
+    write_json(job_dir, "step8_hub_priority.json", &output);
+    write_hub_priority_tsv(job_dir, &output.genes);
+    write_progress(job_dir, "hub_priority", "done", 1.0, "hub priority done");
 }
 
 // run_overview_network builds the gene-level overview network: it recomputes the
@@ -1434,6 +2285,8 @@ fn main() {
         "module_trait" => run_module_trait(&job_dir, &params.module_trait, threads),
         "module_detail" => run_module_detail(&job_dir, &params.module_detail, &params.module_trait, threads),
         "hub" => run_hub(&job_dir, &params.hub, &params.network, &params.module_trait, threads),
+        "rean" => run_rean(&job_dir, &params.rean, &params.network, threads),
+        "hub_priority" => run_hub_priority(&job_dir, &params.hub_priority, &params.network, threads),
         "overview_network" => run_overview_network(&job_dir, &params.overview, &params.network, threads),
         "cluster_elbow" => run_cluster_elbow(&job_dir, &params.cluster),
         "cluster" => run_cluster(&job_dir, &params.cluster, threads),
@@ -1455,5 +2308,274 @@ fn main() {
         write_progress(&job_dir, &step, "error", 1.0, &msg);
         eprintln!("worker error: {msg}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_gating_depends_on_selected_trait_significance() {
+        // Not significant -> kME alone (low GS still accepted).
+        assert!(is_hub(0.9, 0.1, 0.8, 0.3, false));
+        assert!(is_hub(0.9, 0.0, 0.8, 0.3, false));
+        assert!(!is_hub(0.7, 0.9, 0.8, 0.3, false));
+        // Significant -> also requires GS.
+        assert!(is_hub(0.9, 0.5, 0.8, 0.3, true));
+        assert!(!is_hub(0.9, 0.1, 0.8, 0.3, true));
+    }
+
+    #[test]
+    fn significance_checks_only_the_selected_trait() {
+        // Module: trait A significant (cor 0.8, p 0.01); trait B not (cor 0.2, p 0.5).
+        let cor = vec![0.8, 0.2];
+        let p = vec![0.01, 0.5];
+        let traits = vec!["A".to_string(), "B".to_string()];
+        assert!(module_trait_is_significant(&cor, &p, &traits, "A"));
+        assert!(!module_trait_is_significant(&cor, &p, &traits, "B"));
+        assert!(!module_trait_is_significant(&cor, &p, &traits, "C")); // missing trait
+    }
+
+    #[test]
+    fn seeds_are_top_max_hubs_of_the_hub_table() {
+        // scored is kME-desc; significant=true, kme_cutoff=0.8, gs_cutoff=0.3.
+        let scored = vec![
+            (11usize, 0.95, 0.5),  // hub (kME ok, GS ok)
+            (22, 0.90, 0.1),       // NOT hub (GS too low)
+            (33, 0.85, 0.6),       // hub
+            (44, 0.70, 0.9),       // NOT hub (kME too low)
+            (55, 0.82, 0.4),       // hub
+        ];
+        // select_hubs is the production table-filter; seeds = its first max_hubs.
+        let hubs = select_hubs(&scored, 0.8, 0.3, true);
+        assert_eq!(hubs, vec![11, 33, 55]);
+        let seeds: Vec<usize> = hubs.into_iter().take(2).collect();
+        assert_eq!(seeds, vec![11, 33]);
+    }
+
+    #[test]
+    fn select_hubs_empty_when_none_pass() {
+        let scored = vec![(1usize, 0.70, 0.9)];
+        assert!(select_hubs(&scored, 0.8, 0.3, false).is_empty());
+    }
+
+    #[test]
+    fn resolve_candidate_pool_rejects_bad_input() {
+        let mut g2i: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        g2i.insert("g1", 0);
+        g2i.insert("g2", 1);
+
+        // normal
+        assert_eq!(resolve_candidate_pool(&g2i, &["g1".to_string(), "g2".to_string()]), vec![0, 1]);
+
+        // empty pool
+        assert!(std::panic::catch_unwind(|| resolve_candidate_pool(&g2i, &[])).is_err());
+        // unresolvable id
+        assert!(std::panic::catch_unwind(|| resolve_candidate_pool(&g2i, &["gX".to_string()])).is_err());
+        // duplicate id
+        assert!(std::panic::catch_unwind(|| resolve_candidate_pool(&g2i, &["g1".to_string(), "g1".to_string()])).is_err());
+    }
+
+    #[test]
+    fn validate_round_vectors_rejects_degenerate() {
+        // finite, non-constant → Ok
+        assert!(validate_round_vectors(&[vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]).is_ok());
+        // constant (zero variance) → Err
+        assert!(validate_round_vectors(&[vec![1.0, 2.0, 3.0], vec![0.0, 0.0, 0.0]]).is_err());
+        // non-finite → Err
+        assert!(validate_round_vectors(&[vec![1.0, f64::NAN, 3.0]]).is_err());
+        // single-sample vector → Ok (variance undefined, not flagged)
+        assert!(validate_round_vectors(&[vec![1.0]]).is_ok());
+    }
+
+    #[test]
+    fn validate_round_vectors_sparse_counterexample_gene_is_flagged() {
+        // The sparse third-gene counterexample: C = [0,0,0,0,1] resampled as all
+        // zeros becomes constant → the round must be flagged, never silently drop it.
+        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let b = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let c_constant = vec![0.0, 0.0, 0.0, 0.0, 0.0]; // degenerate resample of [0,0,0,0,1]
+        assert!(validate_round_vectors(&[a, b, c_constant]).is_err());
+    }
+
+    #[test]
+    fn hub_priority_end_to_end_fixture() {
+        let dir = std::env::temp_dir().join(format!("rs_wgcna_hub_priority_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // step1_filtered.tsv (5 genes × 6 samples; g5 is grey + constant).
+        let expr = "ID\ts1\ts2\ts3\ts4\ts5\ts6\n\
+                    g1\t1.0\t2.0\t3.0\t4.0\t5.0\t6.0\n\
+                    g2\t1.5\t2.5\t3.5\t4.5\t5.5\t6.5\n\
+                    g3\t6.0\t5.0\t4.0\t3.0\t2.0\t1.0\n\
+                    g4\t2.0\t1.0\t3.0\t1.0\t2.0\t3.0\n\
+                    g5\t1.0\t1.0\t1.0\t1.0\t1.0\t1.0\n";
+        std::fs::write(dir.join("step1_filtered.tsv"), expr).unwrap();
+
+        // step3_modules.json: 4 blue genes + 1 grey.
+        let modules = r#"{"genes":["g1","g2","g3","g4","g5"],"colors":["blue","blue","blue","blue","grey"]}"#;
+        std::fs::write(dir.join("step3_modules.json"), modules).unwrap();
+
+        let hp = HubPriorityParams {
+            select_module: "blue".into(),
+            n_bootstraps: 20,
+            seed: 42,
+            top_k: 2,
+            resampling: "iid".into(),
+            design_confirmed: true,
+            ..Default::default()
+        };
+        let net = NetworkParams { power: 2.0, network_type: "unsigned".into(), ..Default::default() };
+
+        run_hub_priority(&dir, &hp, &net, 1);
+
+        let out: HubPriorityOutput = read_json(&dir, "step8_hub_priority.json");
+        assert_eq!(out.module, "blue");
+        assert_eq!(out.gene_count, 4);
+        assert_eq!(out.genes.len(), 4);
+        assert_eq!(out.valid, 20); // no invalid rounds expected with continuous genes
+        assert_eq!(out.invalid, 0);
+        assert_eq!(out.limited, false);
+        assert_eq!(out.top_k, 2);
+        assert_eq!(out.scope, "fixed_full_module");
+        // module gene order preserved
+        assert_eq!(out.genes[0].gene, "g1");
+        assert_eq!(out.genes[3].gene, "g4");
+        for g in &out.genes {
+            assert!(g.kwithin.is_finite());
+            assert!(g.kme_abs.is_finite());
+            assert!(g.midrank_median.is_some());
+            assert!(g.mean_top_k.is_some());
+            assert!(g.rank_lower >= 1 && g.rank_upper <= 4);
+        }
+
+        // TSV: header + 4 gene rows.
+        let tsv = std::fs::read_to_string(dir.join("step8_hub_priority.tsv")).unwrap();
+        assert!(tsv.starts_with("gene\tkwithin\t"));
+        assert_eq!(tsv.lines().count(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_priority_deterministic_across_seeds() {
+        let dir = std::env::temp_dir().join(format!("rs_wgcna_hub_priority_det_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let expr = "ID\ts1\ts2\ts3\ts4\ts5\ts6\n\
+                    g1\t1.0\t2.0\t3.0\t4.0\t5.0\t6.0\n\
+                    g2\t1.5\t2.5\t3.5\t4.5\t5.5\t6.5\n\
+                    g3\t6.0\t5.0\t4.0\t3.0\t2.0\t1.0\n\
+                    g4\t2.0\t1.0\t3.0\t1.0\t2.0\t3.0\n";
+        std::fs::write(dir.join("step1_filtered.tsv"), expr).unwrap();
+        let modules = r#"{"genes":["g1","g2","g3","g4"],"colors":["blue","blue","blue","blue"]}"#;
+        std::fs::write(dir.join("step3_modules.json"), modules).unwrap();
+
+        let hp = HubPriorityParams {
+            select_module: "blue".into(),
+            n_bootstraps: 20,
+            seed: 42,
+            top_k: 2,
+            resampling: "iid".into(),
+            design_confirmed: true,
+            ..Default::default()
+        };
+        let net = NetworkParams { power: 2.0, network_type: "unsigned".into(), ..Default::default() };
+        run_hub_priority(&dir, &hp, &net, 1);
+        let a: HubPriorityOutput = read_json(&dir, "step8_hub_priority.json");
+        run_hub_priority(&dir, &hp, &net, 1);
+        let b: HubPriorityOutput = read_json(&dir, "step8_hub_priority.json");
+        for (ga, gb) in a.genes.iter().zip(b.genes.iter()) {
+            assert_eq!(ga.gene, gb.gene);
+            assert!((ga.midrank_median.unwrap() - gb.midrank_median.unwrap()).abs() < 1e-12);
+            assert!((ga.mean_top_k.unwrap() - gb.mean_top_k.unwrap()).abs() < 1e-12);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hp_dir(expr: &str, modules: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rs_wgcna_hp_neg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("step1_filtered.tsv"), expr).unwrap();
+        std::fs::write(dir.join("step3_modules.json"), modules).unwrap();
+        dir
+    }
+
+    fn hp_net() -> NetworkParams {
+        NetworkParams { power: 2.0, network_type: "unsigned".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn hub_priority_requires_design_confirmed() {
+        let dir = hp_dir("ID\ts1\ts2\ts3\nG1\t1\t2\t3\nG2\t2\t3\t4\nG3\t4\t3\t2\n", r#"{"genes":["G1","G2","G3"],"colors":["blue","blue","blue"]}"#);
+        let net = hp_net();
+        // default design_confirmed = false → reject
+        let hp_default = HubPriorityParams { select_module: "blue".into(), n_bootstraps: 5, seed: 1, top_k: 1, resampling: "iid".into(), ..Default::default() };
+        assert!(!hp_default.design_confirmed);
+        assert!(std::panic::catch_unwind(|| run_hub_priority(&dir, &hp_default, &net, 1)).is_err());
+        // explicit false → reject
+        let hp_false = HubPriorityParams { design_confirmed: false, ..HubPriorityParams { select_module: "blue".into(), n_bootstraps: 5, seed: 1, top_k: 1, resampling: "iid".into(), ..Default::default() } };
+        assert!(std::panic::catch_unwind(|| run_hub_priority(&dir, &hp_false, &net, 1)).is_err());
+        // explicit true → succeeds
+        let hp_true = HubPriorityParams { design_confirmed: true, ..HubPriorityParams { select_module: "blue".into(), n_bootstraps: 5, seed: 1, top_k: 1, resampling: "iid".into(), ..Default::default() } };
+        run_hub_priority(&dir, &hp_true, &net, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_priority_rejects_missing_module_gene() {
+        // module gene G9 is not in the expression → must reject, not mislabel.
+        let dir = hp_dir("ID\ts1\ts2\nG1\t1\t2\nG2\t2\t3\n", r#"{"genes":["G1","G9"],"colors":["blue","blue"]}"#);
+        let hp = HubPriorityParams { select_module: "blue".into(), n_bootstraps: 5, seed: 1, top_k: 1, resampling: "iid".into(), design_confirmed: true, ..Default::default() };
+        assert!(std::panic::catch_unwind(|| run_hub_priority(&dir, &hp, &hp_net(), 1)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_priority_rejects_duplicate_gene_and_short_colors() {
+        // duplicate gene ID in modules
+        let d1 = hp_dir("ID\ts1\ts2\nG1\t1\t2\nG2\t2\t3\n", r#"{"genes":["G1","G1"],"colors":["blue","blue"]}"#);
+        let hp = HubPriorityParams { select_module: "blue".into(), n_bootstraps: 5, seed: 1, top_k: 1, resampling: "iid".into(), design_confirmed: true, ..Default::default() };
+        assert!(std::panic::catch_unwind(|| run_hub_priority(&d1, &hp, &hp_net(), 1)).is_err());
+        let _ = std::fs::remove_dir_all(&d1);
+        // colors shorter than genes
+        let d2 = hp_dir("ID\ts1\ts2\nG1\t1\t2\nG2\t2\t3\n", r#"{"genes":["G1","G2"],"colors":["blue"]}"#);
+        assert!(std::panic::catch_unwind(|| run_hub_priority(&d2, &hp, &hp_net(), 1)).is_err());
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn hub_priority_rejects_duplicate_sample_info_row() {
+        let dir = hp_dir("ID\ts1\ts2\nG1\t1\t2\nG2\t2\t3\n", r#"{"genes":["G1","G2"],"colors":["blue","blue"]}"#);
+        std::fs::write(dir.join("sample_info.tsv"), "sample\tgroup\ns1\ta\ns1\tb\ns2\ta\n").unwrap();
+        let hp = HubPriorityParams { select_module: "blue".into(), n_bootstraps: 5, seed: 1, top_k: 1, resampling: "stratified".into(), strata_column: "group".into(), design_confirmed: true, ..Default::default() };
+        assert!(std::panic::catch_unwind(|| run_hub_priority(&dir, &hp, &hp_net(), 1)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_priority_counts_invalid_rounds() {
+        // G2 = [0,0,0,0,0,1] becomes constant in some iid resamples → invalid rounds.
+        let dir = hp_dir(
+            "ID\ts1\ts2\ts3\ts4\ts5\ts6\nG1\t1\t2\t3\t4\t5\t6\nG2\t0\t0\t0\t0\t0\t1\n",
+            r#"{"genes":["G1","G2"],"colors":["blue","blue"]}"#,
+        );
+        let hp = HubPriorityParams { select_module: "blue".into(), n_bootstraps: 50, seed: 7, top_k: 1, resampling: "iid".into(), design_confirmed: true, ..Default::default() };
+        run_hub_priority(&dir, &hp, &hp_net(), 1);
+        let out: HubPriorityOutput = read_json(&dir, "step8_hub_priority.json");
+        assert_eq!(out.attempted, 50);
+        assert_eq!(out.valid + out.invalid, 50);
+        assert!(out.invalid > 0, "expected at least one invalid round");
+        assert!(out.limited);
+        assert_eq!(out.genes.len(), 2);
+        // partial invalid → every gene still has a row with valid stats.
+        for g in &out.genes {
+            assert!(g.midrank_median.is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
