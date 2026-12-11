@@ -497,11 +497,16 @@ fn write_progress(job_dir: &Path, step: &str, status: &str, progress: f64, messa
     }
 }
 
-fn read_params(job_dir: &Path) -> Params {
+// A missing params.json means "use defaults". A params.json that exists but does
+// not parse is an error: silently falling back to defaults would produce a
+// "done" run with different numbers than the user selected.
+fn read_params(job_dir: &Path) -> Result<Params, String> {
     let path = job_dir.join("params.json");
     match std::fs::read_to_string(&path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-        Err(_) => Params::default(),
+        Ok(s) => serde_json::from_str(&s)
+            .map_err(|e| format!("invalid params.json ({}): {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Params::default()),
+        Err(e) => Err(format!("cannot read params.json ({}): {e}", path.display())),
     }
 }
 
@@ -904,11 +909,28 @@ fn run_module_trait(job_dir: &Path, params: &ModuleTraitParams, _threads: usize)
 
     write_progress(job_dir, "module_trait", "running", 0.7, "correlating with traits...");
     let (cor, p) = module_trait_cor(&mes, &tdata);
-    let cor_v: Vec<Vec<f64>> = (0..cor.nrows())
-        .map(|i| (0..cor.ncols()).map(|j| cor[(i, j)]).collect())
+    // Go decodes JSON null into float64 as 0 without error, so a NaN written here
+    // would read back as p = 0 (falsely significant). Drop constant traits instead,
+    // and fail loudly if a module itself is degenerate.
+    let (nm_rows, nt_cols) = (cor.nrows(), cor.ncols());
+    for mi in 0..nm_rows {
+        if (0..nt_cols).any(|ti| !cor[(mi, ti)].is_finite()) {
+            panic!("module {} has no defined correlation (zero-variance eigengene)", mods[mi]);
+        }
+    }
+    let kept: Vec<usize> = (0..nt_cols)
+        .filter(|&ti| (0..nm_rows).all(|mi| cor[(mi, ti)].is_finite() && p[(mi, ti)].is_finite()))
+        .collect();
+    let dropped: Vec<String> = (0..nt_cols)
+        .filter(|ti| !kept.contains(ti))
+        .map(|ti| traits[ti].clone())
+        .collect();
+    let traits: Vec<String> = kept.iter().map(|&ti| traits[ti].clone()).collect();
+    let cor_v: Vec<Vec<f64>> = (0..nm_rows)
+        .map(|i| kept.iter().map(|&j| cor[(i, j)]).collect())
         .collect();
     let p_v: Vec<Vec<f64>> = (0..p.nrows())
-        .map(|i| (0..p.ncols()).map(|j| p[(i, j)]).collect())
+        .map(|i| kept.iter().map(|&j| p[(i, j)]).collect())
         .collect();
     let me_v: Vec<Vec<f64>> = (0..mes.nrows())
         .map(|i| (0..mes.ncols()).map(|j| mes[(i, j)]).collect())
@@ -931,7 +953,12 @@ fn run_module_trait(job_dir: &Path, params: &ModuleTraitParams, _threads: usize)
             kme: kme_v,
         },
     );
-    write_progress(job_dir, "module_trait", "done", 1.0, "module-trait done");
+    let msg = if dropped.is_empty() {
+        "module-trait done".to_string()
+    } else {
+        format!("module-trait done; skipped constant traits: {}", dropped.join(", "))
+    };
+    write_progress(job_dir, "module_trait", "done", 1.0, &msg);
 }
 
 fn run_module_detail(job_dir: &Path, params: &ModuleDetailParams, trait_params: &ModuleTraitParams, _threads: usize) {
@@ -2276,7 +2303,14 @@ fn main() {
         std::process::exit(2);
     });
 
-    let params = read_params(&job_dir);
+    let params = match read_params(&job_dir) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_progress(&job_dir, &step, "error", 1.0, &msg);
+            eprintln!("worker error: {msg}");
+            std::process::exit(2);
+        }
+    };
 
     let result = std::panic::catch_unwind(|| match step.as_str() {
         "filter" => run_filter(&job_dir, &params.filter),
@@ -2314,6 +2348,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_params_missing_file_uses_defaults() {
+        let dir = std::env::temp_dir().join(format!("wgcna-params-missing-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.join("params.json"));
+        assert!(read_params(&dir).is_ok());
+    }
+
+    #[test]
+    fn read_params_invalid_json_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("wgcna-params-bad-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("params.json"), r#"{"network":{"power":null}}"#).unwrap();
+        assert!(read_params(&dir).is_err());
+    }
 
     #[test]
     fn hub_gating_depends_on_selected_trait_significance() {
