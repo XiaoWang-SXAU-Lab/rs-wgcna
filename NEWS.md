@@ -7,6 +7,16 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `align_trait_samples` accepts trait tables with more samples than the
+  expression matrix (for example after outlier removal). Extra trait rows are
+  ignored; every expression sample must still have a trait row. Previously any
+  difference in sample count raised `trait/expression sample dimensions differ`.
+- Worker `params.json` that exists but does not parse now fails the step with
+  exit status 2 instead of silently using default parameters. A missing file
+  still means defaults.
+- Module–trait correlations with non-finite values (constant traits) are dropped
+  and reported in the progress message. Go decodes JSON `null` as 0 without
+  error, so a NaN p-value would otherwise read back as falsely significant.
 - Stabilize Student correlation P-values for weak correlations using the
   complementary incomplete beta calculation rather than an unconverged fraction;
   handle infinite Fisher z statistics at perfect correlation explicitly.

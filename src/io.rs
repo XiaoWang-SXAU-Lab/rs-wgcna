@@ -246,11 +246,14 @@ pub fn align_trait_samples(
 ) -> Result<Mat<f64>> {
     validate_identifiers(trait_samples, "trait sample")?;
     validate_identifiers(expression_samples, "expression sample")?;
-    if data.nrows() != trait_samples.len() || trait_samples.len() != expression_samples.len() {
+    if data.nrows() != trait_samples.len() {
         return Err(WgcnaError::InvalidInput(
-            "trait/expression sample dimensions differ".into(),
+            "trait table row count does not match its sample names".into(),
         ));
     }
+    // The trait table may list more samples than the expression matrix after
+    // outlier removal; extra trait rows are simply not used. Every expression
+    // sample must still have a trait row.
     let index: std::collections::HashMap<&str, usize> = trait_samples
         .iter()
         .enumerate()

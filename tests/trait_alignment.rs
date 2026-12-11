@@ -13,8 +13,14 @@ fn reject_ambiguous_or_different_sample_sets() {
     for (source,target) in [(["a","a"],["a","b"]),(["a","b"],["a","a"]),(["a","x"],["a","b"]),(["a",""],["a","b"])] {
         assert!(align_trait_samples(&data,&names(&source),&names(&target)).is_err());
     }
-    assert!(align_trait_samples(&data,&names(&["a","b"]),&names(&["a"])).is_err());
     assert!(align_trait_samples(&Mat::zeros(1,1),&names(&["a","b"]),&names(&["a","b"])).is_err());
+    assert!(align_trait_samples(&data,&names(&["a","b"]),&names(&["a","c"])).is_err());
+}
+#[test]
+fn trait_table_may_list_samples_removed_as_outliers() {
+    let data=Mat::from_fn(3,2,|i,j|(10*i+j) as f64);
+    let aligned=align_trait_samples(&data,&names(&["a","b","c"]),&names(&["c","a"])).unwrap();
+    assert_eq!((aligned.nrows(),aligned[(0,0)],aligned[(1,0)]),(2,20.0,0.0));
 }
 #[test]
 fn reject_missing_and_extra_trait_cells() {

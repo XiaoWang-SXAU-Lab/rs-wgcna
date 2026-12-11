@@ -141,6 +141,10 @@ cargo install --git https://github.com/XiaoWang-SXAU-Lab/rs-wgcna
 
 ## Usage
 
+Trait tables may list more samples than the expression matrix, for example after
+outlier samples are removed from the expression data. Extra trait rows are not
+used. Every expression sample must still have a trait row.
+
 ### Build
 
 ```bash
