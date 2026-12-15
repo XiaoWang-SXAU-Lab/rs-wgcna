@@ -5,6 +5,20 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed (determinism)
+
+- Soft-threshold connectivity summed columns with a parallel fold whose
+  reduction order depended on thread scheduling, so the same run could differ in
+  the last bits between executions (observed up to 1.5e-15 relative). Columns are
+  now summed in fixed blocks, then the block sums are added in fixed order, so
+  repeated runs are bitwise identical. Values can differ from the previous build
+  by the same last-bit amount; power estimates are unchanged on the tested data.
+
+### Added
+
+- Soft-threshold progress: one report per candidate power (1..20) in the
+  progress file, through a read-only `pick_soft_threshold_with_progress` entry point.
+
 ### Performance
 
 - `A x A` in the TOM step now multiplies only the upper block triangle and
