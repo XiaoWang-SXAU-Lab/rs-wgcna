@@ -25,6 +25,7 @@ pub mod merge;
 pub mod module_trait;
 pub mod network;
 pub mod pipeline;
+pub mod progress;
 pub mod resampling;
 pub mod sft;
 pub mod stats;

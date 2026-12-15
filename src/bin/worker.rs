@@ -29,6 +29,9 @@ use rs_wgcna::network::{NetworkType, TomDenom, TomType};
 use rs_wgcna::pipeline::blockwise_modules_with_tree;
 use rs_wgcna::resampling::{resample_indices, Resampling, SplitMix64};
 use rs_wgcna::sft::{pick_soft_threshold, scale_free_check};
+use rs_wgcna::progress::{Reporter, Throttled};
+use rs_wgcna::pipeline::blockwise_modules_with_tree_and_progress;
+use std::sync::Arc;
 use rs_wgcna::stats::pearson_vec;
 use rs_wgcna::tom::tom_from_cor;
 
@@ -749,8 +752,18 @@ fn run_network(job_dir: &Path, params: &NetworkParams, threads: usize) {
     let tom_denom = parse_tom_denom(&params.tom_denom);
     let power = params.power;
 
-    write_progress(job_dir, "network", "running", 0.6, "clustering & cutting modules...");
-    let (colors, tree) = blockwise_modules_with_tree(
+    // Progress is written at most twice a second and mapped into 0.10..0.95;
+    // the remaining range is the final module summary. Nothing here is read by
+    // the computation.
+    let dir = job_dir.to_path_buf();
+    let reporter: Arc<dyn Reporter> = Arc::new(Throttled::new(
+        std::time::Duration::from_millis(500),
+        move |step: &str, frac: f64, msg: &str| {
+            let overall = 0.10 + 0.85 * frac.clamp(0.0, 1.0);
+            write_progress(&dir, step, "running", overall, msg);
+        },
+    ));
+    let (colors, tree) = blockwise_modules_with_tree_and_progress(
         &exp.data,
         power,
         nt,
@@ -761,6 +774,7 @@ fn run_network(job_dir: &Path, params: &NetworkParams, threads: usize) {
         params.deep_split,
         params.detect_cut_height,
         threads,
+        reporter,
     );
 
     let mut module_sizes = BTreeMap::new();

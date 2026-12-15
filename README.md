@@ -198,7 +198,10 @@ rs_WGCNA/
 
 - [x] Core pipeline parity (cor/TOM/hclust/cutree/eigengene/merge/module-trait/kME/GS)
 - [x] Real-data benchmark report
-- [ ] `f32` single-precision mode (half memory, double SIMD throughput)
+- [x] Symmetric `A x A` + stage-level progress reporting for the network step
+  (bitwise-identical results; ~41% faster at 18k genes)
+- [ ] `f32` single-precision mode — **not planned**: results must stay
+  comparable to R WGCNA, so f64 stays
 - [ ] Tiled / out-of-core TOM (eliminate O(G²) memory, drop `maxBlockSize` entirely)
 - [ ] Publish to crates.io
 - [ ] Python / R bindings (`pyo3` / `extendr`)

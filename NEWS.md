@@ -5,6 +5,21 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Performance
+
+- `A x A` in the TOM step now multiplies only the upper block triangle and
+  mirrors the result, because the adjacency matrix is symmetric. The product is
+  bitwise identical (verified on 9,000 genes: 0 of 81,000,000 entries differ) and
+  the network step is about 41% faster at 18,000 genes on an 8-core machine
+  (137 s to 82 s).
+- Network-step progress is reported through a read-only `progress` module:
+  correlation, adjacency, `A x A` (per row chunk), TOM, dissimilarity,
+  clustering, module cleanup and merging each update `progress.json` at most
+  twice per second. Reporting never feeds values back into a computation; the
+  final module file is bitwise identical to the previous build.
+- The dissimilarity matrix is built in place from the TOM matrix instead of
+  cloning a second full `g x g` matrix.
+
 ### Fixed
 
 - `align_trait_samples` accepts trait tables with more samples than the

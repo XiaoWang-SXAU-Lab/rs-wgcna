@@ -11,6 +11,8 @@ use faer::{Accum, Mat, Par};
 use rayon::prelude::*;
 
 use crate::network::{NetworkType, Power, TomDenom, TomType};
+use crate::progress::{Counter, Reporter, Silent};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdjType {
@@ -66,7 +68,22 @@ pub fn tom_from_cor(
     denom: TomDenom,
     threads: usize,
 ) -> Mat<f64> {
+    tom_from_cor_with_progress(cor, power, network_type, tom_type, denom, threads, Arc::new(Silent))
+}
+
+/// Same computation as [`tom_from_cor`]; `reporter` only observes progress.
+#[allow(clippy::too_many_arguments)]
+pub fn tom_from_cor_with_progress(
+    cor: &Mat<f64>,
+    power: f64,
+    network_type: NetworkType,
+    tom_type: TomType,
+    denom: TomDenom,
+    threads: usize,
+    reporter: Arc<dyn Reporter>,
+) -> Mat<f64> {
     let g = cor.nrows();
+    reporter.stage(0.00, "adjacency");
 
     // Map network type to adjacency type.
     let mut adj_type = match network_type {
@@ -110,16 +127,46 @@ pub fn tom_from_cor(
         return a;
     }
 
+    reporter.stage(0.20, "connectivity");
+
     // Compute connectivity (sum of |A| over the row), in parallel over rows.
     let mut conn = vec![0.0f64; g];
     conn.par_iter_mut().enumerate().for_each(|(i, c)| {
         *c = flat_a.iter().skip(i).step_by(g).map(|v| v.abs()).sum();
     });
 
-    // B = A * A (symmetric).
+    reporter.stage(0.35, "A x A");
+
+    // B = A * A for symmetric A, so B is symmetric too. Only the upper block
+    // triangle is multiplied; the lower part mirrors it. Row chunks give progress
+    // reporting without a separate pass over the matrix.
     let mut b = Mat::<f64>::zeros(g, g);
     let par = Par::rayon(threads);
-    matmul(&mut b, Accum::Replace, &a, &a, 1.0, par);
+    let chunk = (g / 20).max(1);
+    let rows = Counter::new(g, 0.35, 0.25, chunk, "A x A", reporter.clone());
+    let mut r0 = 0;
+    while r0 < g {
+        let r1 = (r0 + chunk).min(g);
+        // Row block r0..r1 times the column block r0..g (the right of the diagonal).
+        matmul(
+            b.submatrix_mut(r0, r0, r1 - r0, g - r0),
+            Accum::Replace,
+            a.submatrix(r0, 0, r1 - r0, g),
+            a.submatrix(0, r0, g, g - r0),
+            1.0,
+            par,
+        );
+        // Mirror the block below the diagonal: B[j][i] = B[i][j] for j >= r1 > i.
+        for j in r1..g {
+            for i in r0..r1 {
+                b[(j, i)] = b[(i, j)];
+            }
+        }
+        for _ in r0..r1 {
+            rows.bump();
+        }
+        r0 = r1;
+    }
 
     // The "2" variants use the corrected normalization.
     let form = matches!(
@@ -128,6 +175,9 @@ pub fn tom_from_cor(
     );
 
     let tom_buf = SyncBuf::new(g * g);
+    reporter.stage(0.60, "TOM");
+    // One unit per row; reporting every ~2% keeps the progress file small.
+    let rows = Counter::new(g, 0.60, 0.40, (g / 50).max(1), "TOM", reporter.clone());
     (0..g).into_par_iter().for_each(|j| {
         for i in (j + 1)..g {
             let aij = a[(i, j)];
@@ -187,6 +237,7 @@ pub fn tom_from_cor(
             tom_buf.set(j * g + i, v);
             tom_buf.set(i * g + j, v);
         }
+        rows.bump();
     });
 
     (0..g).into_par_iter().for_each(|i| {

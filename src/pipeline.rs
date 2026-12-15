@@ -9,7 +9,9 @@ use crate::eigengene::module_eigengene;
 use crate::hclust::{hclust_average, HClust};
 use crate::merge::{merge_close_modules, STANDARD_COLORS};
 use crate::network::{NetworkType, TomDenom, TomType};
-use crate::tom::tom_from_cor;
+use crate::progress::{Reporter, Silent};
+use crate::tom::tom_from_cor_with_progress;
+use std::sync::Arc;
 
 /// Convert integer labels to WGCNA colors (`labels2colors`, zeroIsGrey = TRUE).
 pub fn labels_to_colors(labels: &[i32]) -> Vec<String> {
@@ -41,19 +43,55 @@ pub fn blockwise_modules_with_tree(
     detect_cut_height: f64,
     threads: usize,
 ) -> (Vec<String>, HClust) {
+    blockwise_modules_with_tree_and_progress(
+        expr,
+        power,
+        network_type,
+        tom_type,
+        tom_denom,
+        min_module_size,
+        merge_cut_height,
+        deep_split,
+        detect_cut_height,
+        threads,
+        Arc::new(Silent),
+    )
+}
+
+/// Same computation as [`blockwise_modules_with_tree`]; `reporter` only observes
+/// progress and never changes the result.
+#[allow(clippy::too_many_arguments)]
+pub fn blockwise_modules_with_tree_and_progress(
+    expr: &Mat<f64>,
+    power: f64,
+    network_type: NetworkType,
+    tom_type: TomType,
+    tom_denom: TomDenom,
+    min_module_size: usize,
+    merge_cut_height: f64,
+    deep_split: usize,
+    detect_cut_height: f64,
+    threads: usize,
+    reporter: Arc<dyn Reporter>,
+) -> (Vec<String>, HClust) {
     let g = expr.nrows();
 
     // 1. correlation -> TOM -> dissimilarity.
+    reporter.stage(0.00, "correlation");
     let cor = pearson(expr, threads).expect("correlation");
-    let tom = tom_from_cor(&cor, power, network_type, tom_type, tom_denom, threads);
-    let mut diss = tom.clone();
+    reporter.stage(0.10, "adjacency & TOM");
+    let mut diss = tom_from_cor_with_progress(&cor, power, network_type, tom_type, tom_denom, threads, reporter.clone());
+    reporter.stage(0.98, "dissimilarity");
+    // TOM is not needed after this point, so convert in place instead of cloning
+    // a full g x g matrix.
     for i in 0..g {
         for j in 0..g {
-            diss[(i, j)] = 1.0 - tom[(i, j)];
+            diss[(i, j)] = 1.0 - diss[(i, j)];
         }
     }
 
     // 2. hierarchical clustering + dynamic tree cut.
+    reporter.stage(0.98, "clustering");
     let tree = hclust_average(&diss);
     let labels = cutree_hybrid(
         &tree.merge,
@@ -67,6 +105,7 @@ pub fn blockwise_modules_with_tree(
     );
 
     // 3. module eigengenes + kME-based cleanup (delete/trim modules).
+    reporter.stage(0.98, "module cleanup");
     let mes = eigengenes_for_labels(expr, &labels);
     let mut labels = labels;
     cleanup_with_eigengenes(expr, &mut labels, min_module_size, network_type, &mes);
@@ -75,6 +114,7 @@ pub fn blockwise_modules_with_tree(
     reassign_by_kme(expr, &mut labels, network_type, &mes, min_module_size);
 
     // 4. merge close modules + relabel.
+    reporter.stage(0.99, "merging modules");
     let colors = labels_to_colors(&labels);
     let merged = merge_close_modules(expr, &colors, merge_cut_height, threads);
     (merged, tree)
