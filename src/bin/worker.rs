@@ -691,8 +691,14 @@ fn run_soft_threshold(job_dir: &Path, params: &SoftThresholdParams, threads: usi
     write_progress(job_dir, "soft_threshold", "running", 0.7, "scanning powers...");
     // 扫满 1..=20 全部 power，不提前停止。
     let power_vector: Vec<f64> = (1..=20).map(|p| p as f64).collect();
-    let (power_estimate, rows) =
-        pick_soft_threshold(&cor, nt, &power_vector, params.rsquared_cut, 10, false);
+    // One report per power (20 in total); the 0.70..0.98 range is the scan.
+    let (power_estimate, rows) = rs_wgcna::sft::pick_soft_threshold_with_progress(
+        &cor, nt, &power_vector, params.rsquared_cut, 10, false,
+        |idx, count| {
+            let frac = 0.70 + 0.28 * (idx as f64 / count as f64);
+            write_progress(job_dir, "soft_threshold", "running", frac, &format!("scanning power {}/{}", idx + 1, count));
+        },
+    );
 
     // R² 未达标时，用 WGCNA FAQ 经验 power 兜底（同步自 Shiny app 的 getpower 逻辑）。
     let n_samples = exp.data.ncols();

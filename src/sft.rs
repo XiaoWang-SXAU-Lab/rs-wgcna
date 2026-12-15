@@ -320,27 +320,29 @@ fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> [f64; 3] {
 /// (the adjacency diagonal is 1).
 pub fn connectivity(a: &Mat<f64>) -> Vec<f64> {
     let g = a.nrows();
-    // 按列并行累加（列主序连续访问，缓存友好）；fold+reduce 避免数据竞争。
-    let sums: Vec<f64> = (0..g)
+    // Columns are summed in fixed blocks in parallel, then the block partial sums
+    // are added in block order. The summation order depends only on g, never on
+    // thread scheduling, so repeated runs give bitwise identical results.
+    const BLOCK: usize = 256;
+    let nblocks = g.div_ceil(BLOCK);
+    let partials: Vec<Vec<f64>> = (0..nblocks)
         .into_par_iter()
-        .fold(
-            || vec![0.0f64; g],
-            |mut acc, j| {
+        .map(|b| {
+            let mut acc = vec![0.0f64; g];
+            for j in (b * BLOCK)..((b + 1) * BLOCK).min(g) {
                 for i in 0..g {
                     acc[i] += a[(i, j)];
                 }
-                acc
-            },
-        )
-        .reduce(
-            || vec![0.0f64; g],
-            |mut x, y| {
-                for i in 0..g {
-                    x[i] += y[i];
-                }
-                x
-            },
-        );
+            }
+            acc
+        })
+        .collect();
+    let mut sums = vec![0.0f64; g];
+    for p in &partials {
+        for i in 0..g {
+            sums[i] += p[i];
+        }
+    }
     sums.into_iter().map(|s| s - 1.0).collect()
 }
 
@@ -356,9 +358,24 @@ pub fn pick_soft_threshold(
     n_breaks: usize,
     remove_first: bool,
 ) -> (Option<f64>, Vec<[f64; 7]>) {
+    pick_soft_threshold_with_progress(cor, network_type, power_vector, rsquared_cut, n_breaks, remove_first, |_, _| {})
+}
+
+/// Same computation as [`pick_soft_threshold`]. `on_power(index, count)` is called
+/// before each power is evaluated; it only observes progress.
+pub fn pick_soft_threshold_with_progress(
+    cor: &Mat<f64>,
+    network_type: NetworkType,
+    power_vector: &[f64],
+    rsquared_cut: f64,
+    n_breaks: usize,
+    remove_first: bool,
+    mut on_power: impl FnMut(usize, usize),
+) -> (Option<f64>, Vec<[f64; 7]>) {
     let mut rows = Vec::with_capacity(power_vector.len());
     let mut power_estimate = None;
-    for &power in power_vector {
+    for (idx, &power) in power_vector.iter().enumerate() {
+        on_power(idx, power_vector.len());
         let a = adjacency(cor, power, network_type);
         let k = connectivity(&a);
         let (r2, slope, trunc_r2) = scale_free_fit_index(&k, n_breaks, remove_first);
