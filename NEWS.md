@@ -19,6 +19,15 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   final module file is bitwise identical to the previous build.
 - The dissimilarity matrix is built in place from the TOM matrix instead of
   cloning a second full `g x g` matrix.
+- The `A x A` block method was checked bitwise against one full matmul on real
+  adjacency matrices: 0 differing entries at 5,000, 9,000 and 18,000 genes
+  (60 samples, power 8). It is not a guarantee for arbitrary inputs: on random
+  synthetic matrices the blocked sum can differ in the last bit. The real-data
+  check is kept as an ignored test (`RSW_REAL_EXPR=... cargo test --release --
+  --ignored real_data_bitwise`).
+- Average-linkage clustering: the per-iteration nearest-neighbour rescan runs in
+  parallel (rayon). Each rescan keeps the original serial tie rule, and the
+  output is byte-identical at 5k, 8k and 18k genes. Network step 18k: 87 s to 78 s.
 
 ### Fixed
 

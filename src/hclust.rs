@@ -5,6 +5,7 @@
 //! order match `stats::hclust(method="average")` / `fastcluster::hclust` exactly.
 
 use faer::Mat;
+use rayon::prelude::*;
 
 /// Result of hierarchical clustering, in R's `hclust` convention.
 #[derive(Debug, Clone)]
@@ -117,9 +118,15 @@ pub fn hclust_average(diss: &Mat<f64>) -> HClust {
         disnn[i2] = dmin2;
         nn[i2] = jj;
 
-        // Recompute nearest neighbours whose target was i2 or j2.
-        for i in 1..n {
-            if flag[i] && (nn[i] == i2 || nn[i] == j2) {
+        // Recompute nearest neighbours whose target was i2 or j2. Each rescan only
+        // reads `d` and `flag`, so the rescans run in parallel. Each one keeps the
+        // original serial order (first minimum wins), so the result is unchanged.
+        let stale: Vec<usize> = (1..n)
+            .filter(|&i| flag[i] && (nn[i] == i2 || nn[i] == j2))
+            .collect();
+        let rescanned: Vec<(usize, f64)> = stale
+            .par_iter()
+            .map(|&i| {
                 let mut dmin3 = f64::INFINITY;
                 let mut jj3 = 0usize;
                 for j in (i + 1)..=n {
@@ -131,9 +138,12 @@ pub fn hclust_average(diss: &Mat<f64>) -> HClust {
                         }
                     }
                 }
-                nn[i] = jj3;
-                disnn[i] = dmin3;
-            }
+                (jj3, dmin3)
+            })
+            .collect();
+        for (&i, (jj3, dmin3)) in stale.iter().zip(rescanned) {
+            nn[i] = jj3;
+            disnn[i] = dmin3;
         }
     }
 

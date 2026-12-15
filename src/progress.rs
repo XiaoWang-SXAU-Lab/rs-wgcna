@@ -30,10 +30,14 @@ where
     F: Fn(&str, f64, &str) + Send + Sync,
 {
     pub fn new(interval: Duration, emit: F) -> Self {
+        // Far enough in the past that the first update is never skipped. checked_sub
+        // avoids a panic if the monotonic clock is very young.
+        let start = Instant::now()
+            .checked_sub(interval + Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
         Throttled {
             interval,
-            // Far enough in the past that the first update is never skipped.
-            last: Mutex::new(Instant::now() - interval - Duration::from_secs(1)),
+            last: Mutex::new(start),
             emit,
         }
     }
@@ -44,12 +48,21 @@ where
     F: Fn(&str, f64, &str) + Send + Sync,
 {
     fn stage(&self, fraction: f64, message: &str) {
-        let Ok(mut last) = self.last.lock() else { return };
-        if last.elapsed() < self.interval {
-            return;
+        // Decide and update the timestamp under the lock, but call `emit` after
+        // releasing it: `emit` writes a file, and parallel TOM rows must not queue
+        // behind that I/O.
+        let due = {
+            let Ok(mut last) = self.last.lock() else { return };
+            if last.elapsed() < self.interval {
+                false
+            } else {
+                *last = Instant::now();
+                true
+            }
+        };
+        if due {
+            (self.emit)("network", fraction.clamp(0.0, 1.0), message);
         }
-        *last = Instant::now();
-        (self.emit)("network", fraction.clamp(0.0, 1.0), message);
     }
 }
 
