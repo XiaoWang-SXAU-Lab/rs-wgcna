@@ -58,6 +58,8 @@ struct Params {
     #[serde(default)]
     hub_priority: HubPriorityParams,
     #[serde(default)]
+    focused_features: FocusedFeaturesParams,
+    #[serde(default)]
     overview: OverviewParams,
     #[serde(default)]
     cluster: ClusterParams,
@@ -248,6 +250,30 @@ impl Default for HubPriorityParams {
             trait_reference: String::new(),
             trait_comparison: String::new(),
             tie_tol: 1e-9,
+        }
+    }
+}
+
+
+// Focused features: a user-supplied gene or gene set drives a local co-expression
+// subnetwork. No trait or module-trait result is required. It is independent of
+// the hub step and may span several modules (node colour is the module colour).
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct FocusedFeaturesParams {
+    genes: String,
+    top_neighbors: usize,
+    weight_threshold: f64,
+    max_nodes: usize,
+}
+
+impl Default for FocusedFeaturesParams {
+    fn default() -> Self {
+        FocusedFeaturesParams {
+            genes: String::new(),
+            top_neighbors: 20,
+            weight_threshold: 0.02,
+            max_nodes: 400,
         }
     }
 }
@@ -803,6 +829,266 @@ fn run_network(job_dir: &Path, params: &NetworkParams, threads: usize) {
 fn read_json<T: for<'de> Deserialize<'de>>(job_dir: &Path, name: &str) -> T {
     let s = std::fs::read_to_string(job_dir.join(name)).unwrap_or_else(|_| "{}".into());
     serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid {name}: {e}"))
+}
+
+
+fn split_focused_gene_tokens(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；')
+    }) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if seen.insert(token.to_string()) {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+
+// Focused features: a user-supplied gene/gene set drives a local co-expression
+// subnetwork. It does not depend on trait or module-trait results, and may span
+// several modules (each node keeps its module colour). The seed genes are kept
+// even when no neighbour survives the threshold. Candidate pool = seeds + top
+// |Pearson| neighbours up to max_nodes; TOM is computed inside that pool (the
+// same candidate-pool convention as the hub network), then nodes are seeds plus
+// each seed's top-N TOM neighbours. Edges are the induced thresholded TOM graph
+// of those nodes. Input genes absent from the current filtered network universe
+// are reported in warnings/excluded_genes, never silently ignored.
+fn run_focused_features(
+    job_dir: &Path,
+    params: &FocusedFeaturesParams,
+    net_params: &NetworkParams,
+    threads: usize,
+) {
+    use std::collections::{HashMap, HashSet};
+
+    write_progress(job_dir, "focused_features", "running", 0.05, "reading filtered expression...");
+    let exp = read_filtered(job_dir);
+    let mj: ModulesJson = read_json(job_dir, "step3_modules.json");
+    let g = exp.n_genes();
+    if mj.colors.len() != g || mj.genes.len() != g {
+        panic!(
+            "focused_features: step3_modules.json genes/colors length mismatch ({} vs {})",
+            mj.genes.len(), g
+        );
+    }
+    let tokens = split_focused_gene_tokens(&params.genes);
+    if tokens.is_empty() {
+        panic!("focused_features: no gene IDs were provided");
+    }
+    let max_nodes = params.max_nodes.max(1);
+    let top_neighbors = params.top_neighbors.max(1);
+
+    let mut lower: HashMap<String, usize> = HashMap::with_capacity(g);
+    for i in 0..g {
+        lower.entry(exp.genes[i].to_lowercase()).or_insert(i);
+    }
+    let mut matched_idx: Vec<usize> = Vec::new();
+    let mut seen_idx: HashSet<usize> = HashSet::new();
+    let mut matched_genes: Vec<String> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+    for token in &tokens {
+        match lower.get(&token.to_lowercase()).copied() {
+            Some(i) => {
+                if seen_idx.insert(i) {
+                    matched_idx.push(i);
+                    matched_genes.push(exp.genes[i].clone());
+                }
+            }
+            None => excluded.push(token.clone()),
+        }
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if !excluded.is_empty() {
+        warnings.push(format!(
+            "Excluded {} input gene(s) not in the current network gene universe (filtered out or unrecognized): {}",
+            excluded.len(),
+            excluded.iter().take(50).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if matched_idx.is_empty() {
+        let result = serde_json::json!({
+            "input_genes": tokens,
+            "matched_genes": matched_genes,
+            "excluded_genes": excluded,
+            "warnings": warnings,
+            "modules": [],
+            "cross_module": false,
+            "network": {"nodes": [], "edges": []},
+            "network_type": net_params.network_type,
+            "power": net_params.power,
+            "tom_type": net_params.tom_type,
+            "tom_denom": net_params.tom_denom,
+            "weight_threshold": params.weight_threshold,
+            "top_neighbors": top_neighbors,
+            "max_nodes": max_nodes,
+            "candidate_pool_size": 0,
+            "matched_count": 0,
+            "excluded_count": excluded.len(),
+            "tom_scope": "focused_candidate_pool",
+            "method_version": "focused-features-v1",
+            "n_nodes": 0,
+            "n_edges": 0,
+        });
+        write_json(job_dir, "step9_focused_features.json", &result);
+        write_progress(job_dir, "focused_features", "done", 1.0, "focused features network done");
+        return;
+    }
+    if matched_idx.len() > max_nodes {
+        panic!(
+            "focused_features: {} input genes matched but max_nodes is {}; reduce the gene set or raise max_nodes",
+            matched_idx.len(), max_nodes
+        );
+    }
+
+    write_progress(job_dir, "focused_features", "running", 0.2, "correlating candidate pool...");
+    let ns = exp.n_samples();
+    let matched_set: HashSet<usize> = matched_idx.iter().copied().collect();
+    let mut best = vec![-1.0f64; g];
+    for &si in &matched_idx {
+        let a: Vec<f64> = (0..ns).map(|j| exp.data[(si, j)]).collect();
+        for gi in 0..g {
+            if matched_set.contains(&gi) {
+                continue;
+            }
+            let b: Vec<f64> = (0..ns).map(|j| exp.data[(gi, j)]).collect();
+            let c = pearson_vec(&a, &b).abs();
+            if c.is_finite() && c > best[gi] {
+                best[gi] = c;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..g).filter(|i| !matched_set.contains(i)).collect();
+    order.sort_by(|&a, &b| {
+        best[b]
+            .partial_cmp(&best[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| exp.genes[a].cmp(&exp.genes[b]))
+    });
+    let room = max_nodes.saturating_sub(matched_idx.len());
+    let mut candidate: Vec<usize> = matched_idx.clone();
+    candidate.extend(order.into_iter().take(room));
+    let candidate_pool_size = candidate.len();
+    let cand_pos: HashMap<usize, usize> = candidate.iter().enumerate().map(|(i, &gi)| (gi, i)).collect();
+    let seed_pos: HashSet<usize> = matched_idx.iter().filter_map(|gi| cand_pos.get(gi).copied()).collect();
+
+    let mut node_pos: HashSet<usize> = seed_pos.clone();
+    let mut tom: Option<Mat<f64>> = None;
+    if candidate.len() > 1 {
+        write_progress(job_dir, "focused_features", "running", 0.45, "computing focused TOM...");
+        let sub = Mat::from_fn(candidate.len(), ns, |i, j| exp.data[(candidate[i], j)]);
+        let cor = pearson(&sub, threads).expect("focused_features: pearson");
+        let t = tom_from_cor(
+            &cor,
+            net_params.power,
+            parse_network_type(&net_params.network_type),
+            parse_tom_type(&net_params.tom_type),
+            parse_tom_denom(&net_params.tom_denom),
+            threads,
+        );
+        for &sp in &seed_pos {
+            let mut nb: Vec<(usize, f64)> = (0..candidate.len())
+                .filter(|&b| b != sp && !seed_pos.contains(&b))
+                .map(|b| (b, t[(sp, b)]))
+                .filter(|(_, w)| *w > params.weight_threshold)
+                .collect();
+            nb.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            for &(b, _) in nb.iter().take(top_neighbors) {
+                node_pos.insert(b);
+            }
+        }
+        tom = Some(t);
+    }
+    let mut node_vec: Vec<usize> = node_pos.iter().copied().collect();
+    node_vec.sort_unstable();
+    let mut degree = vec![0usize; candidate.len()];
+    let mut strength = vec![0.0f64; candidate.len()];
+    let mut edges: Vec<NetEdge> = Vec::new();
+    if let Some(t) = &tom {
+        write_progress(job_dir, "focused_features", "running", 0.8, "extracting focused edges...");
+        for i in 0..node_vec.len() {
+            for j in (i + 1)..node_vec.len() {
+                let a = node_vec[i];
+                let b = node_vec[j];
+                let w = t[(a, b)];
+                if w > params.weight_threshold {
+                    degree[a] += 1;
+                    degree[b] += 1;
+                    edges.push(NetEdge {
+                        source: exp.genes[candidate[a]].clone(),
+                        target: exp.genes[candidate[b]].clone(),
+                        weight: w,
+                    });
+                }
+            }
+        }
+        for &a in &node_vec {
+            strength[a] = node_vec
+                .iter()
+                .filter(|&&b| b != a)
+                .map(|&b| t[(a, b)])
+                .sum();
+        }
+        if edges.is_empty() {
+            warnings.push("No coexpression edge passed the current weight threshold; lower weight_threshold or add genes.".to_string());
+        }
+    } else {
+        warnings.push("Only one matched gene: no candidate neighbours were available to build edges.".to_string());
+    }
+    if node_pos.len() == seed_pos.len() && candidate.len() > 1 {
+        warnings.push("No TOM neighbour passed the threshold for the matched seed gene(s).".to_string());
+    }
+
+    let mut module_set = std::collections::BTreeSet::new();
+    for &p in &node_vec {
+        module_set.insert(mj.colors[candidate[p]].clone());
+    }
+    let modules: Vec<String> = module_set.into_iter().collect();
+    let cross_module = modules.len() > 1;
+    let nodes: Vec<serde_json::Value> = node_vec
+        .iter()
+        .map(|&p| {
+            serde_json::json!({
+                "id": exp.genes[candidate[p]],
+                "color": mj.colors[candidate[p]],
+                "degree": degree[p],
+                "extracted_tom_strength": strength[p],
+                "is_seed": seed_pos.contains(&p),
+                "is_focused": true,
+            })
+        })
+        .collect();
+    let n_nodes = nodes.len();
+    let n_edges = edges.len();
+    let result = serde_json::json!({
+        "input_genes": tokens,
+        "matched_genes": matched_genes,
+        "excluded_genes": excluded,
+        "warnings": warnings,
+        "modules": modules,
+        "cross_module": cross_module,
+        "network": {"nodes": nodes, "edges": edges},
+        "network_type": net_params.network_type,
+        "power": net_params.power,
+        "tom_type": net_params.tom_type,
+        "tom_denom": net_params.tom_denom,
+        "weight_threshold": params.weight_threshold,
+        "top_neighbors": top_neighbors,
+        "max_nodes": max_nodes,
+        "candidate_pool_size": candidate_pool_size,
+        "matched_count": matched_genes.len(),
+        "excluded_count": excluded.len(),
+        "tom_scope": "focused_candidate_pool",
+        "method_version": "focused-features-v1",
+        "n_nodes": n_nodes,
+        "n_edges": n_edges,
+    });
+    write_json(job_dir, "step9_focused_features.json", &result);
+    write_progress(job_dir, "focused_features", "done", 1.0, "focused features network done");
 }
 
 fn write_json<T: Serialize>(job_dir: &Path, name: &str, v: &T) {
@@ -2339,6 +2625,9 @@ fn main() {
         "module_trait" => run_module_trait(&job_dir, &params.module_trait, threads),
         "module_detail" => run_module_detail(&job_dir, &params.module_detail, &params.module_trait, threads),
         "hub" => run_hub(&job_dir, &params.hub, &params.network, &params.module_trait, threads),
+        "focused_features" => {
+            run_focused_features(&job_dir, &params.focused_features, &params.network, threads)
+        }
         "rean" => run_rean(&job_dir, &params.rean, &params.network, threads),
         "hub_priority" => run_hub_priority(&job_dir, &params.hub_priority, &params.network, threads),
         "overview_network" => run_overview_network(&job_dir, &params.overview, &params.network, threads),
@@ -2646,6 +2935,36 @@ mod tests {
         for g in &out.genes {
             assert!(g.midrank_median.is_some());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn focused_gene_tokens_split_and_dedup() {
+        let tokens = split_focused_gene_tokens("G1, G2\nG3；G1\tG4  G2");
+        assert_eq!(tokens, vec!["G1", "G2", "G3", "G4"]);
+    }
+
+    #[test]
+    fn focused_features_builds_subnetwork_and_warns_on_excluded_input() {
+        let expr = "ID\ts1\ts2\ts3\ts4\nG1\t1\t2\t3\t4\nG2\t1\t2\t3\t4\nG3\t4\t3\t2\t1\nG4\t2\t3\t4\t5\nG5\t1\t1\t2\t3\nG6\t4\t2\t1\t4\n";
+        let modules = r#"{"genes":["G1","G2","G3","G4","G5","G6"],"colors":["blue","blue","blue","red","red","grey"]}"#;
+        let dir = hp_dir(expr, modules);
+        let params = FocusedFeaturesParams {
+            genes: "G1, G2, NOT_A_GENE".into(),
+            top_neighbors: 1,
+            weight_threshold: 0.0,
+            max_nodes: 10,
+        };
+        run_focused_features(&dir, &params, &hp_net(), 1);
+        let out: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("step9_focused_features.json")).unwrap()).unwrap();
+        assert_eq!(out["matched_genes"].as_array().unwrap().len(), 2);
+        assert_eq!(out["excluded_genes"][0], "NOT_A_GENE");
+        assert!(out["warnings"][0].as_str().unwrap().contains("Excluded 1 input gene"));
+        assert!(out["n_nodes"].as_u64().unwrap() >= 2);
+        assert!(out["n_edges"].as_u64().unwrap() >= 1);
+        let nodes = out["network"]["nodes"].as_array().unwrap();
+        assert!(nodes.iter().all(|n| n["is_focused"] == true));
+        assert!(nodes.iter().filter(|n| n["is_seed"] == true).count() == 2);
+        assert_eq!(out["tom_scope"], "focused_candidate_pool");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
